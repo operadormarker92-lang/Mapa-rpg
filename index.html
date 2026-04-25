@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="UTF-8">
+<title>Painel Tático VTR</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+
+<style>
+body { margin:0; background:#0a0f0d; color:#00ff88; font-family:Arial; }
+#map { height:100vh; }
+
+#menu {
+  position:absolute;
+  top:10px; left:10px;
+  background:black; padding:10px;
+  z-index:1000; width:230px;
+}
+
+button,input { width:100%; margin:5px 0; padding:6px; }
+
+.vtr-label { font-size:10px; color:white; }
+</style>
+</head>
+
+<body>
+
+<div id="menu">
+  <button onclick="addViatura()">➕ Nova VTR</button>
+  <button onclick="desselecionar()">🎯 Desselecionar</button>
+
+  <button onclick="ativarExcluir()">❌ Excluir</button>
+  <button onclick="cancelarExcluir()">↩️ Cancelar Exclusão</button>
+
+  <button onclick="togglePatrulha()">🚓 Patrulhamento</button>
+  <button onclick="togglePerseguicao()">🚨 Código 3</button>
+
+  <hr>
+
+  <input id="localBusca" placeholder="Buscar local...">
+  <button onclick="irParaLocal()">📍 Ir para local</button>
+
+  <hr>
+
+  <div id="info">Nenhuma selecionada</div>
+</div>
+
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+<script>
+
+// MAPA
+var map = L.map('map').setView([-23.55, -46.63], 13);
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom:19
+}).addTo(map);
+
+// DADOS
+let unidades = [];
+let contador = 1;
+let selecionada = null;
+let excluirModo = false;
+let modoPerseguicao = false;
+
+let localAtual = { lat:-23.55, lng:-46.63 };
+
+// ÍCONE
+function criarIcone(nome, cor) {
+  return L.divIcon({
+    html: `
+      <div style="text-align:center">
+        <div style="width:14px;height:14px;background:${cor};border-radius:50%;margin:auto;"></div>
+        <div class="vtr-label">${nome}</div>
+      </div>`
+  });
+}
+
+// SIRENE
+function toggleSirene(u){
+  if(u.sireneInterval){
+    clearInterval(u.sireneInterval);
+    u.sireneInterval=null;
+    u.marker.setIcon(criarIcone(u.id,"green"));
+    return;
+  }
+
+  let cor=true;
+  u.sireneInterval=setInterval(()=>{
+    let c=cor?"red":"blue";
+    cor=!cor;
+    u.marker.setIcon(criarIcone(u.id,c));
+  },300);
+}
+
+// ADD VTR
+function addViatura(){
+  let lat=localAtual.lat+(Math.random()-0.5)*0.01;
+  let lng=localAtual.lng+(Math.random()-0.5)*0.01;
+
+  let u={
+    id:"VTR-"+contador++,
+    lat,lng,
+    marker:null,
+    sireneInterval:null,
+    patrulhando:false,
+    movendo:false,
+    cancelarMovimento:null
+  };
+
+  u.marker=L.marker([lat,lng],{
+    icon:criarIcone(u.id,"green")
+  }).addTo(map);
+
+  u.marker.on('click',()=>{
+    if(excluirModo) removerUnidade(u);
+    else selecionarUnidade(u);
+  });
+
+  u.marker.on('dblclick',()=>toggleSirene(u));
+
+  unidades.push(u);
+}
+
+// SELEÇÃO
+function selecionarUnidade(u){
+  if(selecionada===u){ desselecionar(); return; }
+  selecionada=u;
+  info("Selecionada: "+u.id);
+}
+
+function desselecionar(){
+  selecionada=null;
+  info("Nenhuma selecionada");
+}
+
+// EXCLUIR
+function ativarExcluir(){
+  excluirModo=true;
+  desselecionar();
+  info("Modo EXCLUIR ativo");
+}
+
+function cancelarExcluir(){
+  excluirModo=false;
+  info("Exclusão cancelada");
+}
+
+function removerUnidade(u){
+  pararMovimento(u);
+  if(u.sireneInterval) clearInterval(u.sireneInterval);
+  u.patrulhando=false;
+  map.removeLayer(u.marker);
+  unidades=unidades.filter(x=>x!==u);
+}
+
+// INFO
+function info(txt){
+  document.getElementById("info").innerText=txt;
+}
+
+// CLICK MAPA
+map.on('click',e=>{
+  if(!selecionada||excluirModo) return;
+
+  selecionada.patrulhando=false;
+
+  pararMovimento(selecionada);
+  rotaReal(selecionada,e.latlng,modoPerseguicao);
+});
+
+// DISTÂNCIA
+function calcularDistancia(lat1,lon1,lat2,lon2){
+  const R=6371000;
+  const toRad=x=>x*Math.PI/180;
+
+  let dLat=toRad(lat2-lat1);
+  let dLon=toRad(lon2-lon1);
+
+  let a=Math.sin(dLat/2)**2+
+    Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*
+    Math.sin(dLon/2)**2;
+
+  let c=2*Math.atan2(Math.sqrt(a),Math.sqrt(1-a));
+  return R*c;
+}
+
+// CANCELAR MOVIMENTO
+function pararMovimento(u){
+  if(u.cancelarMovimento){
+    u.cancelarMovimento();
+    u.cancelarMovimento=null;
+  }
+  u.movendo=false;
+}
+
+// ROTA
+async function rotaReal(u,dest,codigo3=false){
+  let url=`https://router.project-osrm.org/route/v1/driving/`+
+  `${u.lng},${u.lat};${dest.lng},${dest.lat}?overview=full&geometries=geojson`;
+
+  let res=await fetch(url);
+  let data=await res.json();
+
+  moverNaRota(u,data.routes[0].geometry.coordinates,codigo3);
+}
+
+// MOVIMENTO CORRIGIDO
+function moverNaRota(u,coords,codigo3=false){
+
+  pararMovimento(u);
+
+  let velocidadeKmh=codigo3?120:60;
+  let velocidadeMs=velocidadeKmh*1000/3600;
+
+  let i=0;
+  let ativo=true;
+
+  u.cancelarMovimento=()=>{ ativo=false; };
+
+  function step(){
+
+    if(!ativo) return;
+
+    if(i>=coords.length-1){
+      if(u.patrulhando) proximaPatrulha(u);
+      return;
+    }
+
+    let [lng1,lat1]=coords[i];
+    let [lng2,lat2]=coords[i+1];
+
+    let dist=calcularDistancia(lat1,lng1,lat2,lng2);
+    let tempo=dist/velocidadeMs;
+
+    let passos=Math.max(1,Math.floor(tempo*20));
+    let p=0;
+
+    let interval=setInterval(()=>{
+
+      if(!ativo){
+        clearInterval(interval);
+        return;
+      }
+
+      let t=p/passos;
+
+      let lat=lat1+(lat2-lat1)*t;
+      let lng=lng1+(lng2-lng1)*t;
+
+      u.lat=lat;
+      u.lng=lng;
+
+      u.marker.setLatLng([lat,lng]);
+
+      p++;
+
+      if(p>passos){
+        clearInterval(interval);
+        i++;
+        step();
+      }
+
+    },50);
+  }
+
+  step();
+}
+
+// PATRULHAMENTO
+function togglePatrulha(){
+  if(!selecionada) return;
+
+  selecionada.patrulhando=!selecionada.patrulhando;
+
+  if(selecionada.patrulhando){
+    info("Patrulhando: "+selecionada.id);
+    proximaPatrulha(selecionada);
+  }else{
+    info("Patrulha parada");
+  }
+}
+
+function proximaPatrulha(u){
+  if(!u.patrulhando) return;
+
+  pararMovimento(u);
+
+  let lat=u.lat+(Math.random()-0.5)*0.01;
+  let lng=u.lng+(Math.random()-0.5)*0.01;
+
+  rotaReal(u,{lat,lng});
+}
+
+// PERSEGUIÇÃO
+function togglePerseguicao(){
+  modoPerseguicao=!modoPerseguicao;
+
+  if(modoPerseguicao){
+    info("🚨 Código 3 ativo");
+  }else{
+    info("Código 3 desativado");
+  }
+}
+
+// BUSCAR LOCAL
+async function irParaLocal(){
+  let nome=document.getElementById("localBusca").value;
+
+  let url=`https://nominatim.openstreetmap.org/search?format=json&q=${nome}`;
+  let res=await fetch(url);
+  let data=await res.json();
+
+  if(!data.length) return alert("Local não encontrado");
+
+  let lat=parseFloat(data[0].lat);
+  let lon=parseFloat(data[0].lon);
+
+  localAtual={lat,lng:lon};
+
+  map.setView([lat,lon],15);
+}
+
+</script>
+</body>
+</html>
